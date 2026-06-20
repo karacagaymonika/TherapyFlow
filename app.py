@@ -1,4 +1,6 @@
 import calendar
+import html
+import re
 from datetime import date, datetime, time
 
 import pandas as pd
@@ -402,6 +404,7 @@ MEETING_COLUMNS = [
     "session_notes",
     "follow_up_actions",
     "next_steps",
+    "voice_transcription",
     "archived",
     "created_at",
     "updated_at",
@@ -492,25 +495,30 @@ def appointment_status_class(status: str) -> str:
     return "tf-status"
 
 
+def clean_display_text(value) -> str:
+    """Remove any accidental HTML saved from older demo versions."""
+    text = html.unescape(str(value or ""))
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
 def render_appointment_card(row: pd.Series, show_date: bool = True) -> None:
-    client_name = get_client_name(str(row["client_id"]))
-    date_line = ""
-    if show_date:
-        date_line = f"<p><b>{parse_date(row['meeting_date']).strftime('%d %b %Y')}</b></p>"
+    client_name = clean_display_text(get_client_name(str(row["client_id"])))
+    meeting_time = clean_display_text(row.get("meeting_time", ""))
+    meeting_type = clean_display_text(row.get("meeting_type", "Meeting"))
+    therapist = clean_display_text(row.get("therapist", "Therapist"))
+    status = clean_display_text(row.get("status", "Scheduled"))
 
-    status_class = appointment_status_class(str(row["status"]))
+    with st.container(border=True):
+        st.markdown(f"### {meeting_time} · {client_name}")
 
-    st.markdown(
-        f"""
-        <div class="tf-appointment">
-            <h4>{row['meeting_time']} · {client_name}</h4>
-            {date_line}
-            <p>{row['meeting_type']} with {row['therapist']}</p>
-            <span class="{status_class}">{row['status']}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+        if show_date:
+            st.write(f"**Date:** {parse_date(row.get('meeting_date')).strftime('%d %b %Y')}")
+
+        st.write(f"**Type:** {meeting_type}")
+        st.write(f"**Therapist:** {therapist}")
+        st.write(f"**Status:** {status}")
 
 
 def permission_message() -> None:
@@ -523,6 +531,36 @@ def permission_message() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def save_voice_transcription_to_meeting(meeting_id: str, transcription: str) -> None:
+    meeting_matches = st.session_state.meetings.index[
+        st.session_state.meetings["meeting_id"] == meeting_id
+    ]
+
+    if len(meeting_matches) == 0:
+        st.error("Selected meeting could not be found.")
+        return
+
+    meeting_index = meeting_matches[0]
+    clean_transcription = transcription.strip()
+
+    st.session_state.meetings.at[
+        meeting_index,
+        "voice_transcription",
+    ] = clean_transcription
+    st.session_state.meetings.at[
+        meeting_index,
+        "updated_at",
+    ] = now_text()
+
+    add_audit(
+        "UPDATED",
+        "Meeting",
+        meeting_id,
+        "Added or updated editable voice note transcription.",
+    )
+    st.success(f"Voice transcription saved to meeting {meeting_id}.")
 
 
 # =========================================================
@@ -583,6 +621,7 @@ if "meetings" not in st.session_state:
                 "session_notes": "Discussed client background and current concerns.",
                 "follow_up_actions": "Prepare a fictional wellbeing plan.",
                 "next_steps": "Book a fictional follow-up session.",
+                "voice_transcription": "",
                 "archived": False,
                 "created_at": timestamp,
                 "updated_at": timestamp,
@@ -642,6 +681,7 @@ meeting_defaults = {
     "session_notes": "",
     "follow_up_actions": "",
     "next_steps": "",
+    "voice_transcription": "",
     "archived": False,
     "created_at": now_text(),
     "updated_at": now_text(),
@@ -708,6 +748,7 @@ if can_edit:
         [
             "➕ Add Client",
             "📅 Add Meeting",
+            "🎙️ Voice Notes",
             "✏️ Edit Records",
         ]
     )
@@ -1124,6 +1165,11 @@ elif page == "👥 Clients":
                     st.write(f"**Status:** {meeting['status']}")
                     st.write("**Session notes**")
                     st.write(meeting["session_notes"] or "No notes recorded.")
+
+                    if str(meeting.get("voice_transcription", "")).strip():
+                        st.write("**Voice note transcription**")
+                        st.write(meeting["voice_transcription"])
+
                     st.write("**Follow-up actions**")
                     st.write(
                         meeting["follow_up_actions"]
@@ -1215,6 +1261,11 @@ elif page == "🕘 Meeting History":
                 st.divider()
                 st.write("**Session notes**")
                 st.write(meeting["session_notes"] or "No notes recorded.")
+
+                if str(meeting.get("voice_transcription", "")).strip():
+                    st.write("**Voice note transcription**")
+                    st.write(meeting["voice_transcription"])
+
                 st.write("**Follow-up actions**")
                 st.write(
                     meeting["follow_up_actions"]
@@ -1391,6 +1442,17 @@ elif page == "📅 Add Meeting":
                 )
                 next_steps = st.text_area("Next steps", height=100)
 
+                st.markdown("#### Optional voice note transcription")
+                st.caption(
+                    "Demo workflow: record or upload audio on the Voice Notes page, "
+                    "then review and save the editable transcription to this meeting."
+                )
+                voice_transcription = st.text_area(
+                    "Editable transcription",
+                    height=100,
+                    placeholder="Optional: paste reviewed transcription here.",
+                )
+
                 add_meeting_submitted = st.form_submit_button(
                     "Save meeting",
                     use_container_width=True,
@@ -1431,6 +1493,7 @@ elif page == "📅 Add Meeting":
                                 "session_notes": session_notes.strip(),
                                 "follow_up_actions": follow_up_actions.strip(),
                                 "next_steps": next_steps.strip(),
+                                "voice_transcription": voice_transcription.strip(),
                                 "archived": False,
                                 "created_at": timestamp,
                                 "updated_at": timestamp,
@@ -1450,6 +1513,135 @@ elif page == "📅 Add Meeting":
                         f"Created {meeting_type.lower()} for {selected_client_id}.",
                     )
                     st.success(f"Meeting {meeting_id} saved successfully.")
+
+
+
+
+# =========================================================
+# VOICE NOTES
+# =========================================================
+
+elif page == "🎙️ Voice Notes":
+    st.title("Voice Notes")
+    st.caption(
+        "Record or upload a fictional voice note, review the transcription, "
+        "edit it if needed, and save it to the selected meeting."
+    )
+
+    if not can_edit:
+        permission_message()
+    else:
+        active_meetings_for_voice = st.session_state.meetings[
+            ~st.session_state.meetings["archived"]
+        ].copy()
+
+        if active_meetings_for_voice.empty:
+            st.info("Create a meeting first before adding voice notes.")
+        else:
+            active_meetings_for_voice["parsed_date"] = pd.to_datetime(
+                active_meetings_for_voice["meeting_date"],
+                errors="coerce",
+            )
+            active_meetings_for_voice = active_meetings_for_voice.sort_values(
+                by=["parsed_date", "meeting_time"],
+                ascending=[False, False],
+            )
+
+            meeting_options = {
+                (
+                    f"{row['meeting_id']} — "
+                    f"{parse_date(row['meeting_date']).strftime('%d %b %Y')} "
+                    f"at {row['meeting_time']} — "
+                    f"{get_client_name(row['client_id'])}"
+                ): row["meeting_id"]
+                for _, row in active_meetings_for_voice.iterrows()
+            }
+
+            selected_voice_meeting_label = st.selectbox(
+                "Choose meeting",
+                list(meeting_options.keys()),
+                key="voice_meeting_selector",
+            )
+            selected_voice_meeting_id = meeting_options[
+                selected_voice_meeting_label
+            ]
+
+            meeting_index = st.session_state.meetings.index[
+                st.session_state.meetings["meeting_id"]
+                == selected_voice_meeting_id
+            ][0]
+            selected_meeting = st.session_state.meetings.loc[meeting_index]
+
+            with st.container(border=True):
+                st.markdown('<h3 class="tf-panel-title">🎙 Record voice note</h3>', unsafe_allow_html=True)
+                st.markdown(
+                    '<p class="tf-panel-subtitle">This demo uses fictional data only. The transcription below is a simulated draft so the workflow can be tested safely.</p>',
+                    unsafe_allow_html=True,
+                )
+
+                audio_file = st.audio_input(
+                    "Record a fictional voice note",
+                    key="voice_audio_input",
+                )
+
+                uploaded_audio = st.file_uploader(
+                    "Or upload a fictional audio file",
+                    type=["wav", "mp3", "m4a"],
+                    key="voice_audio_upload",
+                )
+
+                if audio_file:
+                    st.audio(audio_file)
+                    st.success("Voice note recorded in the demo.")
+                elif uploaded_audio:
+                    st.audio(uploaded_audio)
+                    st.success("Voice note uploaded in the demo.")
+
+                existing_transcription = str(
+                    selected_meeting.get("voice_transcription", "")
+                ).strip()
+
+                if not existing_transcription and (audio_file or uploaded_audio):
+                    existing_transcription = (
+                        "Demo transcription: Client discussed current progress, "
+                        "main concerns, and possible next steps. Therapist should "
+                        "review this text, correct any mistakes, and save it to the "
+                        "meeting record."
+                    )
+
+                if not existing_transcription:
+                    existing_transcription = (
+                        "Demo transcription area. Record or upload fictional audio, "
+                        "or type the transcription manually here."
+                    )
+
+                reviewed_transcription = st.text_area(
+                    "Review and edit transcription before saving",
+                    value=existing_transcription,
+                    height=220,
+                    key=f"voice_transcription_{selected_voice_meeting_id}",
+                )
+
+                if st.button(
+                    "Save transcription to selected meeting",
+                    use_container_width=True,
+                    key="save_voice_transcription",
+                ):
+                    save_voice_transcription_to_meeting(
+                        selected_voice_meeting_id,
+                        reviewed_transcription,
+                    )
+
+            with st.container(border=True):
+                st.subheader("Selected meeting preview")
+                render_appointment_card(selected_meeting, show_date=True)
+                st.write("**Current session notes**")
+                st.write(selected_meeting["session_notes"] or "No session notes recorded.")
+                st.write("**Saved voice transcription**")
+                st.write(
+                    selected_meeting.get("voice_transcription", "")
+                    or "No voice transcription saved yet."
+                )
 
 
 # =========================================================
@@ -1702,6 +1894,13 @@ elif page == "✏️ Edit Records":
                         height=100,
                     )
 
+                    edit_voice_transcription = st.text_area(
+                        "Voice note transcription",
+                        value=str(meeting_record.get("voice_transcription", "")),
+                        height=120,
+                        help="Editable transcription reviewed by the therapist before saving.",
+                    )
+
                     update_meeting_submitted = st.form_submit_button(
                         "Save meeting changes",
                         use_container_width=True,
@@ -1730,6 +1929,7 @@ elif page == "✏️ Edit Records":
                             "session_notes": edit_session_notes.strip(),
                             "follow_up_actions": edit_follow_up.strip(),
                             "next_steps": edit_next_steps.strip(),
+                            "voice_transcription": edit_voice_transcription.strip(),
                             "updated_at": now_text(),
                         }
 
